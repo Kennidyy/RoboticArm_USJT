@@ -1,0 +1,11 @@
+{
+  "name": "a3-roboticarm",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "node apps/server/main.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

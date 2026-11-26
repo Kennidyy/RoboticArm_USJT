@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A3 · Simulador do braço</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script type="module" src="/panel.js"></script>
+</head>
+<body>
+  <header><strong>A3 <span>/</span> ROBOTIC ARM</strong><span>Simulação local</span></header>
+  <main>
+    <h1>Simulador do braço</h1>
+    <section aria-label="Painel de simulação">
+      <figure>
+        <figcaption>Vista lateral <small>Modelo virtual</small></figcaption>
+        <svg viewBox="0 0 360 220" role="img" aria-label="Diagrama das duas articulações do braço virtual">
+          <path d="M20 191H340" stroke="#35525e"/>
+          <path d="M105 188L118 168H142L155 188Z" fill="#8db1b6"/>
+          <polyline id="links" fill="none" stroke="#67dfba" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
+          <circle cx="130" cy="172" r="8" fill="#fff"/>
+          <circle id="joint" r="6" fill="#fff"/>
+        </svg>
+      </figure>
+      <article>
+        <h2>Preset de demonstração</h2>
+        <p>Partir da origem, alcançar, elevar e retornar.</p>
+        <dl><dt>Estado</dt><dd id="status" role="status">Conectando…</dd>
+        <dt>Etapa</dt><dd id="pose">—</dd>
+        <dt>Progresso</dt><dd id="progress">—</dd></dl>
+        <button id="run" disabled>Executar preset</button>
+      </article>
+    </section>
+  </main>
+</body>
+</html>
