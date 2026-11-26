@@ -872,21 +872,22 @@ function drawShelfBoxes(boxes, summary, width, height) {
   const padding = 4;
   const labelHeight = fontSize + 2 * padding;
 
-  function drawLabeledBox(box, label, color) {
+  function drawLabeledBox(box, label, color, dashed = false) {
     const [x, y] = box;
     const labelWidth = Math.ceil(context.measureText(label).width) + 2 * padding;
     const labelY = y >= labelHeight ? y - labelHeight : y;
+    context.setLineDash(dashed ? [6, 4] : []);
     context.strokeStyle = color;
     context.strokeRect(...box);
     context.fillStyle = color;
     context.fillRect(x, labelY, labelWidth, labelHeight);
-    context.fillStyle = '#0b1018';
+    context.fillStyle = '#181818';
     context.fillText(label, x + padding, labelY + labelHeight / 2);
   }
 
-  drawLabeledBox(scaleShelfBounds(shelfBounds, width, height), summary, '#9bd9ff');
+  drawLabeledBox(scaleShelfBounds(shelfBounds, width, height), summary, '#d0d0d0', true);
   for (const box of boxes) {
-    if (box) drawLabeledBox(box.bounds, box.label, '#70ffac');
+    if (box) drawLabeledBox(box.bounds, box.label, '#fff');
   }
 }
 
