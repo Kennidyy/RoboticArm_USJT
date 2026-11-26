@@ -1,0 +1,20 @@
+{
+  "name": "robotic-control-center",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "start": "npm --prefix .. start",
+    "dev:server": "npm run dev -w @robotic/server",
+    "build": "npm run build -w @robotic/contracts && npm run build -w @robotic/server && npm run build -w @robotic/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "engines": { "node": ">=22" },
+  "devDependencies": {
+    "@types/node": "22.13.10",
+    "typescript": "5.7.3",
+    "vitest": "3.0.9"
+  }
+}

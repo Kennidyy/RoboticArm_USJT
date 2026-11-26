@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+.env
+firmware/include/secrets.h
+firmware/.pio/
+*.log
+.DS_Store
+coverage/
+*.tsbuildinfo
+apps/web/playwright-report/
+apps/web/test-results/
