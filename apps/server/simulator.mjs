@@ -1,12 +1,13 @@
 import { performance } from 'node:perf_hooks';
 
-const poses = [
+const demo = [
   { name: 'Origem', shoulder: 40, elbow: 55 },
   { name: 'Alcançar', shoulder: 25, elbow: 20 },
   { name: 'Elevar', shoulder: 65, elbow: 35 },
   { name: 'Retornar', shoulder: 40, elbow: 55 },
 ];
 const segmentMs = 2000;
+let poses = demo;
 let startedAt = null;
 
 export function snapshot() {
@@ -26,8 +27,17 @@ export function snapshot() {
   };
 }
 
-export function startPreset() {
+export function validSequence(sequence) {
+  const angle = value => Number.isInteger(value) && value >= 0 && value <= 180;
+  return Array.isArray(sequence) && sequence.length >= 2 && sequence.length <= 16 &&
+    sequence.every(p => p && typeof p.name === 'string' && p.name.trim().length > 0 &&
+      p.name.length <= 40 && angle(p.shoulder) && angle(p.elbow));
+}
+
+export function startPreset(sequence = demo) {
+  if (!validSequence(sequence)) throw new RangeError('Sequência inválida');
   if (snapshot().status === 'running') return false;
+  poses = sequence.map(({ name, shoulder, elbow }) => ({ name, shoulder, elbow }));
   startedAt = performance.now();
   return true;
 }
