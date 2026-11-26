@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "start": "node apps/server/main.mjs"
+    "start": "npm --prefix control-center run build && node --env-file-if-exists=control-center/.env apps/server/start.mjs",
+    "start:simulator": "node apps/server/main.mjs"
   },
   "engines": {
     "node": ">=22"

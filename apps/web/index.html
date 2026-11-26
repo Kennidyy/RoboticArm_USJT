@@ -5,32 +5,227 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>A3 · Simulador do braço</title>
   <link rel="stylesheet" href="/panel.css">
+  <!-- simulation -->
   <script type="module" src="/panel.js"></script>
+  <!-- /simulation -->
+  <script type="module" src="/workspace.js"></script>
+  <script type="module" src="/bench.js"></script>
 </head>
 <body>
-  <header><strong>A3 <span>/</span> ROBOTIC ARM</strong><span>Simulação local</span></header>
+  <header>
+    <strong class="brand"><b>A3</b> Controle do braço</strong>
+    <div class="session"><button id="usb-stop-header" class="danger" type="button" hidden>Solicitar parada USB</button><span id="workspace-mode">WebSocket · 2 servos</span><span id="connection">Conectando…</span></div>
+  </header>
+  <nav class="a3-nav" aria-label="Áreas do A3">
+    <!-- simulation -->
+    <a href="#simulador">Simulador</a>
+    <!-- /simulation -->
+    <a href="#operacao" data-group="operacao">Operação</a>
+    <a href="#controle-usb">Controle USB</a>
+    <a href="#treinamento">Treinamento</a>
+    <a href="#telemetria" data-group="monitoramento">Monitoramento</a>
+  </nav>
   <main>
+    <!-- simulation -->
+    <div data-view="simulador" hidden>
     <h1>Simulador do braço</h1>
-    <section aria-label="Painel de simulação">
+    <section class="simulator-grid" aria-label="Painel de simulação">
       <figure>
-        <figcaption>Vista lateral <small>Modelo virtual</small></figcaption>
-        <svg viewBox="0 0 360 220" role="img" aria-label="Diagrama das duas articulações do braço virtual">
-          <path d="M20 191H340" stroke="#35525e"/>
-          <path d="M105 188L118 168H142L155 188Z" fill="#8db1b6"/>
-          <polyline id="links" fill="none" stroke="#67dfba" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
-          <circle cx="130" cy="172" r="8" fill="#fff"/>
-          <circle id="joint" r="6" fill="#fff"/>
-        </svg>
+        <figcaption><label for="view-mode">Vista 3D</label>
+          <select id="view-mode"><option value="assembly">Montagem original</option><option value="simulation">Simulador animado</option></select></figcaption>
+        <div id="viewport" tabindex="0" role="group" aria-label="Braço articulado em 3D" aria-describedby="orbit-help">
+          <img id="assembly-preview" src="/models/braco-a3.png" alt="Render do braço original com bielas e garra">
+          <canvas id="assembly" aria-label="Montagem original na pose do Blender" hidden></canvas>
+          <div id="world" aria-hidden="true" hidden><div class="floor"></div></div>
+        </div>
+        <div class="view-tools"><small id="orbit-help">Carregando montagem…</small>
+          <div class="zoom-tools" role="group" aria-label="Zoom da vista">
+            <button type="button" id="zoom-out" aria-label="Diminuir zoom">−</button>
+            <span id="zoom-level" aria-label="Zoom atual">100%</span>
+            <button type="button" id="zoom-in" aria-label="Aumentar zoom">+</button>
+          </div>
+          <button id="home-view" type="button">Centralizar vista</button></div>
       </figure>
       <article>
-        <h2>Preset de demonstração</h2>
-        <p>Partir da origem, alcançar, elevar e retornar.</p>
+        <label for="preset">Sequência de movimento</label>
+        <select id="preset"><option value="demo">Preset de demonstração</option><option value="custom">Meu preset</option></select>
+        <p id="summary">Partir da origem, alcançar, elevar e retornar.</p>
         <dl><dt>Estado</dt><dd id="status" role="status">Conectando…</dd>
         <dt>Etapa</dt><dd id="pose">—</dd>
         <dt>Progresso</dt><dd id="progress">—</dd></dl>
         <button id="run" disabled>Executar preset</button>
+        <p id="message" role="alert"></p>
       </article>
     </section>
+    <form id="editor" hidden>
+      <h2>Poses do meu preset</h2>
+      <p>A sequência segue a ordem abaixo, com dois segundos entre poses.</p>
+      <div id="rows"></div>
+      <button type="button" id="add">Adicionar pose</button>
+    </form>
+    </div>
+    <!-- /simulation -->
+    <div data-view="operations" hidden>
+      <h1 id="operations-title"></h1>
+      <nav class="subnav" data-subnav="operacao" aria-label="Operação" hidden>
+        <a href="#operacao">Visão geral</a>
+        <a href="#controle-manual">Controle manual</a>
+      </nav>
+      <nav class="subnav" data-subnav="monitoramento" aria-label="Monitoramento" hidden>
+        <a href="#telemetria">Telemetria</a>
+        <a href="#calibracao">Calibração</a>
+        <a href="#diagnostico">Diagnóstico</a>
+      </nav>
+      <div id="operations-root"><p role="status">Conectando à central de operação.</p></div>
+    </div>
+    <div id="control-panel" data-view="controle-usb" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>Controle USB</h1>
+          <span id="usb-connection" role="status">Desconectado</span>
+        </div>
+        <button id="connect" class="primary" type="button">Conectar ESP32</button>
+      </div>
+      <p id="feedback" role="status">Conecte o ESP32 por USB e feche o Monitor Serial do Arduino IDE.</p>
+    <div class="layout">
+      <section class="card motor-controls" aria-labelledby="motor-title">
+        <div class="section-title"><h2 id="motor-title">Motores</h2><button id="home" disabled>Centralizar</button></div>
+        <div id="motors" class="motor-grid"></div>
+        <p class="hint">Os controles movem os atuadores em tempo real.</p>
+        <details id="joystick-settings" class="disclosure joystick">
+          <summary>Joystick <span id="joystick-status" class="pill" role="status">Aguardando controle</span></summary>
+          <p class="hint">Conecte um controle USB ou Bluetooth. Use os analógicos para mover o braço e volte ao centro para parar.</p>
+          <dl class="joystick-map">
+            <div><dt>Esquerdo ↔</dt><dd>Base</dd></div>
+            <div><dt>Esquerdo ↕</dt><dd>Articulação 1</dd></div>
+            <div><dt>Direito ↕</dt><dd>Articulação 2</dd></div>
+            <div><dt>Direito ↔</dt><dd>Garra</dd></div>
+          </dl>
+          <div id="joystick-calibration" class="joystick-calibration" hidden>
+            <p id="joystick-instruction" class="hint" role="status"></p>
+            <button id="joystick-calibrate" type="button">Calibrar joystick</button>
+            <button id="joystick-skip" type="button" hidden>Pular este eixo</button>
+          </div>
+          <label class="joystick-option"><input id="joystick-claw" type="checkbox"> Habilitar garra no joystick</label>
+        </details>
+      </section>
+      <section class="preset card" aria-labelledby="preset-title">
+        <div class="section-title"><h2 id="preset-title">Preset do ESP32</h2><span id="draft" class="counter">— / 32</span></div>
+        <p id="motion" class="motion">Aguardando conexão</p>
+        <div class="draft-actions">
+          <button id="usb-add" class="primary" disabled>Adicionar posição</button>
+          <button id="reset" disabled>Novo rascunho</button>
+        </div>
+        <button id="save" class="save" disabled>Salvar no ESP32</button>
+        <div class="saved">
+          <h3>Sequência salva <span id="saved-count"></span></h3>
+          <p id="empty" class="hint">Conecte o ESP32 para consultar o preset.</p>
+          <ol id="positions" aria-label="Posições salvas"></ol>
+        </div>
+        <div class="play-actions">
+          <button id="usb-run" disabled>Executar uma vez</button>
+          <button id="loop" disabled>Repetir em loop</button>
+        </div>
+        <button id="stop" class="stop" disabled>Solicitar parada</button>
+        <details class="disclosure maintenance">
+          <summary>Manutenção do preset</summary>
+          <p class="hint">Apaga o rascunho e o preset salvo no ESP32.</p>
+          <button id="clear" type="button" class="clear" disabled>Apagar dados do ESP32</button>
+        </details>
+      </section>
+    </div>
+    </div>
+    <div id="camera-workspace" data-view="treinamento" data-training="true" hidden>
+      <h1>Treinamento</h1>
+      <nav class="a3-actions" aria-label="Modo da câmera">
+        <button id="show-training" type="button" aria-pressed="true">Banco de exemplos</button>
+        <button id="show-camera" type="button" aria-pressed="false">Análise ao vivo</button>
+      </nav>
+    <section class="card camera" aria-labelledby="camera-title">
+      <div class="section-title">
+        <h2 id="camera-title">Câmera do tablet</h2>
+        <div class="a3-actions" style="margin-bottom:0">
+          <button id="toggle-qr" type="button" hidden>Ocultar QR code</button>
+          <button id="camera-connect" type="button">Conectar câmera</button>
+        </div>
+      </div>
+      <p id="camera-status" class="hint" role="status">Abra o link no tablet para transmitir a imagem.</p>
+      <div id="camera-pairing" hidden>
+        <div id="camera-preview-grid" class="camera-preview">
+          <div id="camera-invite" class="camera-invite">
+            <canvas id="camera-qr" role="img" aria-label="QR code para abrir a câmera no tablet" hidden></canvas>
+            <label for="camera-link">Link para abrir no tablet</label>
+            <div class="camera-link">
+              <input id="camera-link" type="url" readonly>
+              <button id="camera-copy" type="button">Copiar link</button>
+            </div>
+          </div>
+          <div>
+            <div class="camera-feed">
+              <div id="camera-view"></div>
+              <canvas id="shelf-frame" aria-label="Contorno da prateleira, ocupação dos níveis e detecção da borracha verde" role="img" hidden></canvas>
+            </div>
+            <div class="camera-actions" style="margin-top:.65rem">
+              <button id="camera-capture" class="primary" type="button">Baixar quadro (PNG)</button>
+              <p id="camera-capture-status" role="status"></p>
+            </div>
+            <div id="shelf-analysis" class="shelf-analysis" role="status" hidden>
+              <p id="shelf-status" class="hint">Aguardando a imagem do tablet…</p>
+              <dl id="shelf-levels"></dl>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="training-panel" class="card training" aria-labelledby="training-title">
+      <div class="section-title">
+        <h2 id="training-title">Exemplos de treinamento</h2>
+        <button id="training-capture" class="primary" type="button" disabled>Capturar para rotular</button>
+      </div>
+      <p id="training-status" class="hint" role="status">Conecte a câmera para capturar um exemplo.</p>
+      <form id="training-form" hidden>
+        <div class="training-editor">
+          <div>
+            <div id="training-image-area" class="training-image-area">
+              <img id="training-image" alt="Quadro capturado da câmera do tablet" draggable="false">
+              <div id="training-boxes" aria-hidden="true"></div>
+            </div>
+            <p class="hint">Arraste na imagem para contornar cada peça. Você pode escolher ou editar a classe ao lado.</p>
+          </div>
+          <div class="training-fields">
+            <label for="training-label">Classe da próxima peça</label>
+            <input id="training-label" type="text" maxlength="64" autocomplete="off" list="training-class-options" placeholder="Ex.: amarelo">
+            <div id="training-class-chips" class="class-chips" aria-label="Classes sugeridas"></div>
+            <datalist id="training-class-options"></datalist>
+            <ul id="training-labels" aria-label="Peças marcadas"></ul>
+            <label><input id="training-empty" type="checkbox"> Imagem sem peças</label>
+            <label for="training-description">Descrição</label>
+            <textarea id="training-description" rows="3" maxlength="500" placeholder="Ex.: nível superior, luz acesa"></textarea>
+            <button class="primary" type="submit">Salvar exemplo</button>
+            <button id="training-discard" type="button">Fechar sem salvar</button>
+          </div>
+        </div>
+      </form>
+      <div class="training-library">
+        <div class="section-title">
+          <h3 id="training-count">Exemplos salvos</h3>
+          <div class="a3-actions training-files">
+            <label class="file-action">Importar exemplos (JSON)
+              <input id="training-import" type="file" accept=".json,application/json" disabled>
+            </label>
+            <button id="training-export" type="button" disabled>Exportar JSON</button>
+          </div>
+        </div>
+        <ul id="training-samples" aria-labelledby="training-count"></ul>
+        <p id="training-class-summary" class="hint">Nenhuma classe marcada.</p>
+        <div class="camera-actions">
+          <button id="training-fit" class="primary" type="button" disabled>Treinar modelo de cor</button>
+          <button id="training-test" type="button" disabled>Testar ao vivo</button>
+        </div>
+        <p id="training-model-status" class="hint" role="status">Salve um exemplo marcado e uma imagem sem peças para começar.</p>
+      </div>
+    </section>
+    </div>
   </main>
 </body>
 </html>
