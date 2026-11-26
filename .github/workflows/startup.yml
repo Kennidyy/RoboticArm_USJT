@@ -1,0 +1,41 @@
+name: Startup from a clean clone
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci --prefix control-center
+      - name: Install browser test tools
+        run: python -m pip install playwright==1.55.0
+      - run: python -m playwright install --with-deps chromium
+        if: runner.os == 'Linux'
+      - run: python -m playwright install chromium
+        if: runner.os != 'Linux'
+      - run: npm --prefix control-center run build -w @robotic/contracts
+        if: runner.os == 'Linux'
+      - run: npm --prefix control-center test
+        if: runner.os == 'Linux'
+      - name: Exercise startup with simulation disabled
+        run: python tests/startup.py
+      - name: Exercise opt-in simulation
+        if: runner.os == 'Linux'
+        env:
+          A3_TEST_SIMULATION: '1'
+        run: python tests/startup.py
