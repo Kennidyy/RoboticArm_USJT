@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "start": "npm --prefix control-center run build && node --env-file-if-exists=control-center/.env apps/server/start.mjs",
+    "start": "node apps/server/bootstrap.mjs",
     "start:simulator": "node apps/server/main.mjs"
   },
   "engines": {
