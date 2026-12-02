@@ -2,7 +2,7 @@
 
 Inicie o [painel A3](../README.md) e abra **Controle USB** ou **Treinamento**. Use o QR code da seção **Câmera do tablet** para iniciar a transmissão.
 
-O [sketch](ControleBracoPresets.ino) controla a base, as duas articulações e a garra pelo ESP32. A garra abre a 75° e fecha a 100°. A alteração compilou, mas a gravação na placa e o teste físico ficaram pendentes.
+O [sketch](ControleBracoPresets.ino) controla a base, as duas articulações e a garra pelo ESP32. A garra abre a 80° e fecha a 100°. A pose base é B=135°, A1=15°, A2=180°, G=100°. A alteração compilou, mas a gravação na placa e o teste físico ficaram pendentes.
 
 ## Retomar após 13/11/2026
 

@@ -16,7 +16,7 @@ constexpr MotorConfig MOTORS[] = {
   {"B",  13,  0, 180},
   {"A1", 12, 15, 180},
   {"A2", 14,  0, 180},
-  {"G",  27, 75, 100},
+  {"G",  27, 80, 100},
 };
 constexpr size_t MOTOR_COUNT = sizeof(MOTORS) / sizeof(MOTORS[0]);
 constexpr size_t CLAW_INDEX = 3;
@@ -32,11 +32,11 @@ struct Pose {
   uint8_t angles[MOTOR_COUNT];
 };
 
-constexpr Pose HOME = {{90, 90, 90, 90}};
+constexpr Pose HOME = {{135, 15, 180, 100}};
 Servo servos[MOTOR_COUNT];
 Pose currentPose = HOME;
 Pose targetPose = HOME;
-Pose motionStartPose = HOME;
+float commandedAngles[MOTOR_COUNT];
 Pose draft[MAX_POSES];
 Pose preset[MAX_POSES];
 size_t draftCount = 0;
@@ -45,13 +45,15 @@ Preferences storage;
 bool storageReady = false;
 bool motorsReady = false;
 
-enum class Playback { Idle, Once, Loop };
+enum class Playback { Idle, Once, Loop, ColorAuto, ColorTest };
 Playback playback = Playback::Idle;
 size_t playbackIndex = 0;
+const Pose* playbackPoses = preset;
+size_t playbackCount = 0;
+void showColorStatus();
 bool moving = false;
 uint32_t lastStepAt = 0;
-uint32_t motionStartedAt = 0;
-uint32_t motionDuration = 0;
+uint32_t motionFramesLeft = 0;
 uint32_t arrivedAt = 0;
 
 bool validAngle(size_t motor, long angle) {
@@ -103,11 +105,11 @@ void loadPreset() {
     }
   }
   presetCount = count;
+  if (adjustedJoint || adjustedClaw) storage.putBytes(PRESET_KEY, preset, count * sizeof(Pose));
   if (adjustedJoint) {
-    storage.putBytes(PRESET_KEY, preset, count * sizeof(Pose));
     Serial.println("Angulos da articulacao 1 limitados ao minimo de 15 graus.");
   }
-  if (adjustedClaw) Serial.println("Garra do preset ajustada para 75 a 100 graus.");
+  if (adjustedClaw) Serial.println("Garra do preset ajustada para 80 a 100 graus.");
 }
 
 void savePreset() {
@@ -143,12 +145,13 @@ void listPreset() {
 }
 
 void showStatus() {
+  showColorStatus();
   Serial.print("Angulos comandados:");
   printPose(currentPose);
   Serial.printf("Movimento: %s | Rascunho: %u | Preset salvo: %u\n",
                 moving ? "em andamento" : "parado",
                 unsigned(draftCount), unsigned(presetCount));
-  if (playback != Playback::Idle) {
+  if (playback == Playback::Once || playback == Playback::Loop) {
     Serial.printf("%s | Posicao %u de %u\n",
                   playback == Playback::Loop ? "LOOP" : "RUN",
                   unsigned(playbackIndex + 1), unsigned(presetCount));
@@ -164,7 +167,8 @@ void showHelp() {
   Serial.println("SAVE - Salva o rascunho no ESP32, substituindo o preset anterior");
   Serial.println("LIST - Mostra o preset salvo; STATUS - Mostra os angulos comandados");
   Serial.println("RUN - Executa o preset uma vez; LOOP - Repete o preset salvo");
-  Serial.println("STOP - Interrompe o movimento; H - Volta ao centro");
+  Serial.println("STOP - Interrompe o movimento; H - Volta a pose base");
+  Serial.println("COLOR STATUS - Sensor e automacao; COLOR STOP - Desarma");
   Serial.println("HELP - Mostra os comandos");
 }
 
@@ -174,41 +178,37 @@ void stopMotion() {
   targetPose = currentPose;
 }
 
-void startMotion(const Pose &target, uint32_t now) {
-  motionStartPose = currentPose;
+void planMotion(const Pose &target, uint32_t now, uint32_t minimumFrames) {
+  if (moving && memcmp(target.angles, targetPose.angles, MOTOR_COUNT) == 0) return;
+  if (!moving) lastStepAt = now;
   targetPose = target;
-  moving = memcmp(currentPose.angles, targetPose.angles, MOTOR_COUNT) != 0;
-  lastStepAt = now;
-  motionStartedAt = now;
-  uint8_t maxDistance = 0;
+  float distance = 0.0f;
   for (size_t motor = 0; motor < MOTOR_COUNT; ++motor) {
-    const uint8_t distance = abs(int(targetPose.angles[motor]) - int(motionStartPose.angles[motor]));
-    if (distance > maxDistance) maxDistance = distance;
+    distance = fmaxf(distance, fabsf(target.angles[motor] - commandedAngles[motor]));
   }
-  motionDuration = uint32_t(maxDistance) * MOTION_MS_PER_DEGREE;
+  moving = distance > 0.0f;
+  motionFramesLeft = moving ? max(minimumFrames, uint32_t(ceilf(distance * MOTION_MS_PER_DEGREE / UPDATE_MS))) : 0;
   arrivedAt = now;
 }
+
+void startMotion(const Pose &target, uint32_t now) {
+  planMotion(target, now, 1);
+}
+
+#include "ColorSensor.h"
 
 void updateMotion(uint32_t now) {
   if (moving && now - lastStepAt >= UPDATE_MS) {
     lastStepAt = now;
-    const uint32_t elapsed = now - motionStartedAt;
-    const float linear = motionDuration == 0 || elapsed >= motionDuration
-                           ? 1.0f
-                           : float(elapsed) / float(motionDuration);
-    const float eased = linear * linear * (3.0f - 2.0f * linear);
+    // Emit one bounded step even if a status message delayed this iteration.
     for (size_t motor = 0; motor < MOTOR_COUNT; ++motor) {
-      uint8_t &angle = currentPose.angles[motor];
-      const uint8_t target = targetPose.angles[motor];
-      const int start = motionStartPose.angles[motor];
-      const float smoothAngle = elapsed >= motionDuration
-                                  ? float(target)
-                                  : float(start) + (int(target) - start) * eased;
-      const int next = int(lroundf(smoothAngle));
-      writeAngleSmooth(motor, smoothAngle);
-      angle = uint8_t(next);
+      const float target = targetPose.angles[motor];
+      float &angle = commandedAngles[motor];
+      angle = motionFramesLeft == 1 ? target : angle + (target - angle) / motionFramesLeft;
+      writeAngleSmooth(motor, angle);
+      currentPose.angles[motor] = uint8_t(lroundf(angle));
     }
-    moving = elapsed < motionDuration;
+    moving = --motionFramesLeft != 0;
     if (!moving) {
       arrivedAt = now;
       if (playback == Playback::Idle) {
@@ -218,10 +218,16 @@ void updateMotion(uint32_t now) {
     }
   }
 
-  if (playback == Playback::Idle || moving || now - arrivedAt < PAUSE_MS) return;
+  if (playback == Playback::Idle || moving || now - arrivedAt < playbackPause()) return;
 
   ++playbackIndex;
-  if (playbackIndex == presetCount) {
+  if (playbackIndex == playbackCount) {
+    if (playback == Playback::ColorAuto || playback == Playback::ColorTest) {
+      const bool automatic = playback == Playback::ColorAuto;
+      playback = Playback::Idle;
+      finishColorPlayback(automatic);
+      return;
+    }
     if (playback == Playback::Once) {
       playback = Playback::Idle;
       Serial.println("Execucao concluida.");
@@ -229,7 +235,7 @@ void updateMotion(uint32_t now) {
     }
     playbackIndex = 0;
   }
-  startMotion(preset[playbackIndex], now);
+  startMotion(playbackPoses[playbackIndex], now);
 }
 
 void handleCommand(char *line) {
@@ -237,6 +243,13 @@ void handleCommand(char *line) {
   if (command == nullptr) return;
   char *argument = strtok(nullptr, " \t");
   for (char *c = command; *c != '\0'; ++c) *c = toupper(static_cast<unsigned char>(*c));
+  if (strcmp(command, "SORT") == 0) { handleSortCommand(argument); return; }
+  if (strcmp(command, "COLOR") == 0) { handleColorCommand(argument); return; }
+  if ((colorArmed() || colorMode == ColorMode::Testing) && strcmp(command, "STOP") != 0 &&
+      strcmp(command, "STATUS") != 0 && strcmp(command, "LIST") != 0 && strcmp(command, "HELP") != 0) {
+    Serial.println("Use STOP antes de alterar a operacao automatica.");
+    return;
+  }
 
   for (size_t motor = 0; motor < MOTOR_COUNT; ++motor) {
     if (strcmp(command, MOTORS[motor].command) != 0) continue;
@@ -253,7 +266,8 @@ void handleCommand(char *line) {
     } else {
       Pose target = targetPose;
       target.angles[motor] = angle;
-      startMotion(target, millis());
+      // Spread short joystick/slider increments over the 50 ms input interval.
+      planMotion(target, millis(), (50 + UPDATE_MS - 1) / UPDATE_MS);
       Serial.printf("Alvo %s=%ld\n", command, angle);
     }
     return;
@@ -262,6 +276,7 @@ void handleCommand(char *line) {
   if (argument != nullptr) {
     Serial.println("Comando invalido. Digite HELP.");
   } else if (strcmp(command, "STOP") == 0) {
+    cancelColor("", false);
     stopMotion();
     Serial.println("Movimento interrompido. Servos mantem o ultimo angulo comandado.");
   } else if (strcmp(command, "STATUS") == 0) {
@@ -290,7 +305,7 @@ void handleCommand(char *line) {
     }
     stopMotion();
     startMotion(HOME, millis());
-    Serial.println("Retornando ao centro.");
+    Serial.println("Retornando a pose base.");
   } else if (strcmp(command, "ADD") == 0) {
     if (!motorsReady) {
       Serial.println("Servos indisponiveis.");
@@ -319,7 +334,9 @@ void handleCommand(char *line) {
     } else {
       playback = strcmp(command, "LOOP") == 0 ? Playback::Loop : Playback::Once;
       playbackIndex = 0;
-      startMotion(preset[0], millis());
+      playbackPoses = preset;
+      playbackCount = presetCount;
+      startMotion(playbackPoses[0], millis());
       Serial.printf("%s iniciado. Use STOP para interromper.\n", command);
     }
   } else {
@@ -328,7 +345,7 @@ void handleCommand(char *line) {
 }
 
 void readSerial() {
-  static char line[48];
+  static char line[80];
   static size_t length = 0;
   static bool invalid = false;
 
@@ -352,6 +369,7 @@ void readSerial() {
 }
 
 void setup() {
+  Serial.setTxBufferSize(2048);
   Serial.begin(115200);
   storageReady = storage.begin("braco", false);
   if (!storageReady) Serial.println("Memoria de presets indisponivel.");
@@ -368,14 +386,18 @@ void setup() {
     }
   }
   for (size_t motor = 0; motor < MOTOR_COUNT; ++motor) {
+    commandedAngles[motor] = currentPose.angles[motor];
     if (motorsReady) writeAngle(motor, currentPose.angles[motor]);
     else if (servos[motor].attached()) servos[motor].detach();
   }
 
+  // Allocate LED PWM after the four fixed-frequency servo channels.
+  setupColor();
   Serial.println("Controle do braco. Digite HELP para ver os comandos.");
 }
 
 void loop() {
   readSerial();
   updateMotion(millis());
+  updateColor();
 }
