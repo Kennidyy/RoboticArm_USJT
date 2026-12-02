@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "workspaces": ["apps/*", "packages/*"],
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "start": "npm --prefix .. start",
     "dev:server": "npm run dev -w @robotic/server",
@@ -11,10 +14,15 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present"
   },
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
     "@types/node": "22.13.10",
     "typescript": "5.7.3",
     "vitest": "3.0.9"
+  },
+  "dependencies": {
+    "esptool-js": "0.7.1"
   }
 }

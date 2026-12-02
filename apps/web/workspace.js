@@ -17,9 +17,15 @@ const usbConnection = document.getElementById('usb-connection');
 const localViews = new Set(views.map(pane => pane.dataset.view).filter(view => view !== 'operations'));
 let operationsModule;
 let currentPage = 'operacao';
+let deviceSource = 'WebSocket';
 
 export function syncHeaderStatus() {
-  if (currentPage === 'controle-usb') {
+  const usbOperation = Object.hasOwn(pages, currentPage) && deviceSource === 'USB';
+  const manualUsb = currentPage === 'controle-manual' && usbOperation;
+  operations.hidden = manualUsb || !Object.hasOwn(pages, currentPage);
+  document.getElementById('control-panel').hidden = currentPage !== 'controle-usb' && !manualUsb;
+  if (Object.hasOwn(pages, currentPage)) mode.textContent = usbOperation ? 'USB · 4 atuadores' : 'WebSocket · 2 servos';
+  if (currentPage === 'controle-usb' || currentPage === 'sensor-cor' || usbOperation) {
     const online = usbConnection?.dataset.online === 'true';
     connection.textContent = usbConnection?.textContent || 'Desconectado';
     connection.dataset.tone = online ? 'green' : 'gray';
@@ -62,6 +68,7 @@ function showView() {
   mode.textContent = {
     simulador: 'Simulação de poses',
     'controle-usb': 'USB · 4 atuadores',
+    'sensor-cor': 'USB · TCS3200',
     treinamento: 'Visão da prateleira',
   }[page] ?? 'WebSocket · 2 servos';
   syncHeaderStatus();
@@ -79,4 +86,9 @@ function showView() {
 
 window.addEventListener('hashchange', showView);
 window.addEventListener('a3:statuschange', syncHeaderStatus);
+window.addEventListener('a3:monitor-source', event => {
+  deviceSource = event.detail;
+  syncHeaderStatus();
+  window.dispatchEvent(new Event('a3:viewchange'));
+});
 showView();

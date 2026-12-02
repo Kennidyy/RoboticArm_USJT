@@ -22,6 +22,7 @@
     <!-- /simulation -->
     <a href="#operacao" data-group="operacao">Operação</a>
     <a href="#controle-usb">Controle USB</a>
+    <a href="#sensor-cor">Sensor de cor</a>
     <a href="#treinamento">Treinamento</a>
     <a href="#telemetria" data-group="monitoramento">Monitoramento</a>
   </nav>
@@ -84,12 +85,15 @@
           <h1>Controle USB</h1>
           <span id="usb-connection" role="status">Desconectado</span>
         </div>
-        <button id="connect" class="primary" type="button">Conectar ESP32</button>
+        <div class="usb-actions">
+          <button id="flash-firmware" type="button">Instalar firmware</button>
+          <button id="connect" class="primary" type="button">Conectar ESP32</button>
+        </div>
       </div>
       <p id="feedback" role="status">Conecte o ESP32 por USB e feche o Monitor Serial do Arduino IDE.</p>
     <div class="layout">
       <section class="card motor-controls" aria-labelledby="motor-title">
-        <div class="section-title"><h2 id="motor-title">Motores</h2><button id="home" disabled>Centralizar</button></div>
+        <div class="section-title"><h2 id="motor-title">Motores</h2><button id="home" disabled>Pose base</button></div>
         <div id="motors" class="motor-grid"></div>
         <p class="hint">Os controles movem os atuadores em tempo real.</p>
         <details id="joystick-settings" class="disclosure joystick">
@@ -135,6 +139,7 @@
       </section>
     </div>
     </div>
+    <div id="color-workspace" data-view="sensor-cor" hidden></div>
     <div id="camera-workspace" data-view="treinamento" data-training="true" hidden>
       <h1>Treinamento</h1>
       <nav class="a3-actions" aria-label="Modo da câmera">
@@ -163,7 +168,7 @@
           <div>
             <div class="camera-feed">
               <div id="camera-view"></div>
-              <canvas id="shelf-frame" aria-label="Contorno da prateleira, ocupação dos níveis e detecção da borracha verde" role="img" hidden></canvas>
+              <canvas id="shelf-frame" aria-label="Contornos das peças detectadas" role="img" hidden></canvas>
             </div>
             <div class="camera-actions" style="margin-top:.65rem">
               <button id="camera-capture" class="primary" type="button">Baixar quadro (PNG)</button>
@@ -171,7 +176,6 @@
             </div>
             <div id="shelf-analysis" class="shelf-analysis" role="status" hidden>
               <p id="shelf-status" class="hint">Aguardando a imagem do tablet…</p>
-              <dl id="shelf-levels"></dl>
             </div>
           </div>
         </div>

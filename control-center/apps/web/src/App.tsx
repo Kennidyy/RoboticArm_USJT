@@ -6,6 +6,7 @@ import { Card, CommandBadge, Empty, EventIcon, Metric, StatusPill } from "./comp
 import { DigitalTwin } from "./DigitalTwin.js";
 import { MiniChart } from "./MiniChart.js";
 import { useRobotStore } from "./store.js";
+import { UsbMonitor, useUsbState } from "./UsbMonitor.js";
 
 const showDigitalTwin = false;
 
@@ -13,18 +14,38 @@ type CommandInput = DeviceCommand extends infer Command ? Command extends Device
 const stateLabels: Record<string, string> = { BOOTING: "INICIALIZANDO", IDLE: "PRONTO", RUNNING: "EM CICLO", WAITING_FOR_SENSOR_CLEAR: "AGUARDANDO SENSOR LIVRE", PAUSED: "PAUSADO", FAULT: "FALHA" };
 const stateTone = (state?: string) => state === "FAULT" ? "red" as const : state === "RUNNING" || state === "IDLE" ? "green" as const : state?.includes("WAITING") || state === "BOOTING" ? "yellow" as const : "gray" as const;
 const fmtDuration = (ms: number | null | undefined) => ms == null ? "—" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
-const fmtTime = (iso?: string) => iso ? new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(iso)) : "—";
+const timeFormatter = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const fmtTime = (iso?: string) => iso ? timeFormatter.format(new Date(iso)) : "—";
 
 export function Operations() {
   const [page, setPage] = useState(() => location.hash.slice(1));
+  const [environment, setEnvironment] = useState<string>();
+  const usb = useUsbState();
   const { connection, telemetry, samples, events, commandResults, lastMessageAt, connect } = useRobotStore();
   useEffect(() => connect(), [connect]);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadEnvironment() {
+      try {
+        const response = await fetch("/health", { signal: controller.signal });
+        if (response.ok) setEnvironment((await response.json()).environment);
+      } catch { /* The existing connection state covers an unavailable server. */ }
+    }
+    void loadEnvironment();
+    return () => controller.abort();
+  }, []);
   useEffect(() => {
     const updatePage = () => setPage(location.hash.slice(1));
     window.addEventListener("hashchange", updatePage);
     return () => window.removeEventListener("hashchange", updatePage);
   }, []);
   const operational = connection === "ONLINE" && telemetry?.deviceConnection === "ONLINE";
+  const useUsb = usb !== null && (environment === "DISABLED" || usb.connection !== "DISCONNECTED");
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("a3:monitor-source", { detail: useUsb ? "USB" : "WebSocket" }));
+  }, [useUsb]);
+
+  if (useUsb && usb) return <UsbMonitor state={usb} page={page}/>;
 
   return <div className="operation-content">
     <div className="a3-bar section-title" role="status">

@@ -1,8 +1,13 @@
+import { parseColorStatus, colorLocked } from './color-sensor.mjs';
+import { mountSorting } from './sorting-ui.mjs';
+import { HOME_POSE, LIMITS, signature, occupancy, sensorColorReading } from './sorting-domain.mjs';
+import { colorBin, detectColorComponents } from './vision.mjs';
+
 const motors = [
   { id: 'B', name: 'Base', pin: 13, min: 0, max: 180 },
   { id: 'A1', name: 'Articulação 1', pin: 12, min: 15, max: 180 },
   { id: 'A2', name: 'Articulação 2', pin: 14, min: 0, max: 180 },
-  { id: 'G', name: 'Garra', pin: 27, min: 75, max: 100, minLabel: 'Aberta', maxLabel: 'Fechada' },
+  { id: 'G', name: 'Garra', pin: 27, min: LIMITS[3][0], max: LIMITS[3][1], minLabel: 'Aberta', maxLabel: 'Fechada' },
 ];
 const maxPoses = 32;
 const sliderIntervalMs = 50;
@@ -18,7 +23,15 @@ const posePattern = /\bB=(\d+) A1=(\d+) A2=(\d+) G=(\d+)$/;
 const statusPattern = /^Movimento: (em andamento|parado) \| Rascunho: (\d+) \| Preset salvo: (\d+)$/;
 const encoder = new TextEncoder();
 let session;
+let sortPending = false;
 let connecting = false;
+let flashing = false;
+let usbSamples = [];
+let usbLatest = null;
+let publishedConnection = '';
+let sortingConfig = {revision: -1, config: {colors: [], sectors: []}};
+let usbNotice = { text: '', error: false };
+const flashButton = byId('flash-firmware');
 const joystick = { pad: null, mapping: null, calibration: null, armed: false, moved: false };
 const joystickAxes = [0, 1, 3, 2];
 const joystickDeadZone = 0.18;
@@ -36,7 +49,7 @@ const controls = motors.map((motor, index) => {
   const maxLabel = motor.maxLabel ? `${motor.maxLabel} · ` : '';
   card.innerHTML = `
     <div class="motor-heading"><div><label for="motor-${motor.id}">${motor.name}</label><small>GPIO ${motor.pin}</small></div><output aria-hidden="true">—</output></div>
-    <input id="motor-${motor.id}" type="range" min="${motor.min}" max="${motor.max}" value="90" disabled>
+    <input id="motor-${motor.id}" type="range" min="${motor.min}" max="${motor.max}" value="${HOME_POSE[index]}" disabled>
     <div class="range-labels"><span>${minLabel}${motor.min}°</span><span>${maxLabel}${motor.max}°</span></div>
     <div class="motor-steps" role="group" aria-label="Ajuste fino de ${motor.name}">
       <button type="button" data-step="-5" disabled>-5°</button>
@@ -49,7 +62,7 @@ const controls = motors.map((motor, index) => {
   const stepButtons = [...card.querySelectorAll('.motor-steps button')];
   const applyTargetAngle = (nextAngle) => {
     const active = session;
-    if (!active?.ready || active.closing || active.playback || active.action || active.stopping) return;
+    if (!active?.ready || active.closing || active.playback || active.action || active.stopping || sortPending || active.sortTransition || colorLocked(active.color)) return;
     const clamped = Math.min(motor.max, Math.max(motor.min, nextAngle));
     queueTarget(active, index, clamped);
     scheduleTargets(active);
@@ -68,34 +81,72 @@ const controls = motors.map((motor, index) => {
   return { slider, angle, stepButtons, min: motor.min, max: motor.max };
 });
 
+function usbConnectionState() {
+  return flashing ? 'FLASHING' : session?.closing ? 'DISCONNECTED' : session?.ready ? 'ONLINE' : session || connecting ? 'CONNECTING' : 'DISCONNECTED';
+}
+
+function publishUsbState() {
+  const connection = usbConnectionState();
+  publishedConnection = connection;
+  const color = connection === 'ONLINE' ? session.color ?? null : null;
+  window.dispatchEvent(new CustomEvent('a3:usb-state', { detail: {
+    connection, motors, latest: usbLatest, samples: usbSamples, notice: usbNotice,
+    color, colorReading: sensorColorReading(color, sortingConfig.config.colors, session?.lastPieceRgb, Date.now(), session?.lastPieceRaw),
+    sessionId: session?.sortSessionId ?? null, stopping: Boolean(session?.stopping),
+    colorBusy: Boolean(session?.action || session?.moving || session?.playback || session?.stopping || session?.targets.some(Boolean)),
+  } }));
+}
+
+window.addEventListener('a3:usb-request', publishUsbState);
+
+function recordUsbStatus(active) {
+  const timestamp = Date.now();
+  usbLatest = {
+    timestamp, angles: [...active.angles], moving: active.moving,
+    draftCount: active.draftCount, presetCount: active.presetCount,
+  };
+  // Keep one sample per second, with a bounded in-memory history.
+  if (!usbSamples.length || timestamp - usbSamples[usbSamples.length - 1].timestamp >= 1000) {
+    usbSamples = [...usbSamples, usbLatest].slice(-3600);
+  }
+  publishUsbState();
+}
+
 function message(text, error = false) {
   const feedback = byId('feedback');
   feedback.textContent = text;
   feedback.dataset.error = String(error);
+  if (usbNotice.text !== text || usbNotice.error !== error) {
+    usbNotice = { text, error };
+    publishUsbState();
+  }
 }
 
 function render() {
   const active = session;
   const ready = !!active?.ready && !active.closing;
-  const busy = !!active?.action || !!active?.playback || !!active?.moving || !!active?.stopping || active?.targets.some((target) => target !== null);
+  const auto = sortPending || active?.sortTransition || colorLocked(active?.color);
+  const busy = auto || !!active?.action || !!active?.playback || !!active?.moving || !!active?.stopping || active?.targets.some((target) => target !== null);
   const badge = byId('connection');
-  badge.textContent = ready ? 'ESP32 conectado' : active || connecting ? 'Conectando…' : 'Desconectado';
+  badge.textContent = flashing ? 'Gravando firmware…' : ready ? 'ESP32 conectado' : active || connecting ? 'Conectando…' : 'Desconectado';
   badge.dataset.online = String(ready);
+  if (publishedConnection !== usbConnectionState()) publishUsbState();
   window.dispatchEvent(new Event('a3:statuschange'));
   buttons.connect.textContent = ready ? 'Desconectar' : 'Conectar ESP32';
-  buttons.connect.disabled = connecting || !!active?.closing;
-  buttons.home.disabled = !ready || !!active?.playback || !!active?.action || !!active?.stopping;
+  buttons.connect.disabled = flashing || connecting || !!active?.closing;
+  flashButton.disabled = flashing || connecting || !!active;
+  buttons.home.disabled = !ready || auto || !!active?.playback || !!active?.action || !!active?.stopping;
   buttons.add.disabled = !ready || busy || active.draftCount >= maxPoses;
   buttons.reset.disabled = !ready || busy || active.draftCount === 0;
   buttons.save.disabled = !ready || busy || active.draftCount === 0;
   buttons.run.disabled = !ready || busy || active.presetCount === 0;
   buttons.loop.disabled = buttons.run.disabled;
   buttons.stop.disabled = !active?.writer || !!active.closing;
-  buttons.clear.disabled = !ready;
+  buttons.clear.disabled = !ready || auto || busy;
   headerStop.hidden = buttons.stop.disabled || !byId('control-panel').hidden;
 
   controls.forEach(({ slider, angle, stepButtons, min, max }, index) => {
-    const locked = !ready || !!active?.playback || !!active?.action || !!active?.stopping;
+    const locked = !ready || auto || !!active?.playback || !!active?.action || !!active?.stopping;
     slider.disabled = locked;
     if (!ready) {
       for (const btn of stepButtons) btn.disabled = true;
@@ -163,7 +214,7 @@ function queueTarget(active, index, angle) {
 }
 
 function scheduleTargets(active) {
-  if (active.closing || active.stopping || active.sendingTargets || active.targetTimer !== null || !active.pendingTargets.size) return;
+  if (active.closing || active.stopping || sortPending || active.sortTransition || colorLocked(active.color) || active.sendingTargets || active.targetTimer !== null || !active.pendingTargets.size) return;
   const delay = Math.max(0, active.nextTargetAt - performance.now());
   if (delay === 0) {
     void sendTargets(active);
@@ -200,27 +251,79 @@ function refresh(active, list = false) {
 
 function completeRequest(active) {
   const request = active.request;
-  if (!request?.receivedStatus || (request.list && request.poses.length !== active.presetCount)) return;
+  if (!request?.receivedStatus || !request.pose || (request.list && request.poses.length !== active.presetCount)) return;
   active.request = null;
   if (request.action && active.action === request.action) active.action = null;
   if (!active.ready && !request.list) return;
   const first = !active.ready;
   active.ready = true;
+  active.lastStatusRequestAt = request.sentAt;
+  active.lastStatusPose = [...request.pose];
+  recordUsbStatus(active);
   if (request.list) showPreset(request.poses);
   if (first) message('ESP32 conectado. Ajuste os motores e adicione as posições na ordem desejada.');
   render();
 }
 
+async function captureCurrentPose() {
+  const active = session;
+  const startedAt = performance.now();
+  const deadline = startedAt + 5000;
+  while (performance.now() < deadline) {
+    if (!active?.ready || active !== session || active.closing || active.stopping ||
+        active.action || active.playback || sortPending || active.sortTransition || colorLocked(active.color)) {
+      throw new Error('Conecte o ESP32 e mantenha o braço em modo manual para capturar.');
+    }
+    if (active.lastStatusRequestAt > startedAt && active.color?.sortProtocol === 1 &&
+        Date.now() - active.color.timestamp < 1500 && !active.moving &&
+        !active.sendingTargets && !active.pendingTargets.size && !active.targets.some(Boolean)) {
+      return [...active.lastStatusPose];
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error('Não foi possível confirmar uma pose atual com o braço parado. Aguarde e tente novamente.');
+}
+
 function onLine(active, line) {
+  if (active !== session || active.closing) return;
+  if (/^SORT_(ACK|EVENT) /.test(line)) {
+    window.dispatchEvent(new CustomEvent('a3:sort-line', {detail: {line, sessionId: active.sortSessionId}}));
+    return;
+  }
+  if (line.startsWith('COLOR ')) {
+    active.sortSessionId ??= crypto.randomUUID();
+    const data = parseColorStatus(line);
+    if (data) {
+      active.color = { ...data, timestamp: Date.now() };
+      if (!data.sorting || data.sortTesting) { active.lastPieceRgb = null; active.lastPieceRaw = null; }
+      else if (data.ticket > 0 && ['AWAIT_VISION','RUNNING'].includes(data.mode)) {
+        active.lastPieceRgb = data.ticketRgb;
+        active.lastPieceRaw = data.ticketRaw;
+      }
+      if (colorLocked(data)) {
+        active.sortTransition = false;
+        cancelTargets(active);
+        active.targets.fill(null);
+        joystick.armed = joystick.moved = false;
+      }
+    }
+    return;
+  }
+  if (/^COLOR_(ACK|EVENT|ROUTE|POSE) /.test(line)) {
+    window.dispatchEvent(new CustomEvent('a3:color-line', { detail: line }));
+    return;
+  }
   if (!active.ready && (/^Base: \d+$/.test(line) || line === 'Modo manual e LOOP ativados.')) {
-    void disconnect('O ESP32 respondeu com o sketch antigo. Grave o ControleBracoPresets.ino pelo Arduino IDE e conecte novamente.');
+    void disconnect('O ESP32 respondeu com o sketch antigo. Use Instalar firmware e conecte novamente.');
     return;
   }
   const pose = line.match(posePattern)?.slice(1).map(Number);
   const status = line.match(statusPattern);
   const progress = line.match(/^(LOOP|RUN) \| Posicao (\d+) de (\d+)$/);
   if (line.startsWith('Angulos comandados:') && pose) {
+    if (!pose.every((angle, i) => angle >= motors[i].min && angle <= motors[i].max)) return;
     active.angles = pose;
+    if (active.request) active.request.pose = pose;
   } else if (status) {
     active.moving = status[1] === 'em andamento';
     active.draftCount = Number(status[2]);
@@ -250,6 +353,7 @@ function onLine(active, line) {
     active.moving = false;
     if (line.startsWith('Movimento')) {
       active.stopping = false;
+      active.sortTransition = false;
       active.stopAcknowledged?.();
     }
     message(line.startsWith('Movimento') ? 'Movimento interrompido.' : 'Execução concluída.');
@@ -285,7 +389,7 @@ async function read(active) {
       const { value, done } = await active.reader.read();
       if (done) break;
       const lines = (buffer + decoder.decode(value, { stream: true })).split('\n');
-      buffer = lines.pop().slice(-512);
+      buffer = lines.pop().slice(-1024);
       for (const line of lines) onLine(active, line.trim());
     }
   } catch {
@@ -328,7 +432,8 @@ async function disconnect(reason) {
   render();
 }
 
-async function connect() {
+async function connect(selectedPort) {
+  if (flashing || connecting) return;
   if (session) return disconnect();
   if (!navigator.serial) {
     message('Abra o painel no Microsoft Edge ou no Chrome para conectar via USB.', true);
@@ -338,28 +443,33 @@ async function connect() {
   render();
   let port;
   try {
-    port = await navigator.serial.requestPort({ filters: [esp32Usb] });
-    await port.open({ baudRate: 115200 });
+    port = selectedPort ?? await navigator.serial.requestPort({ filters: [esp32Usb] });
+    await port.open({ baudRate: 115200, flowControl: 'none' });
+    // CH9102 usa DTR e RTS para controlar BOOT e EN do ESP32.
+    // Libera ambos para manter o firmware em execução normal.
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
     const active = {
       port, reader: port.readable.getReader(), writer: port.writable.getWriter(),
-      angles: motors.map(() => 90), targets: motors.map(() => null),
+      angles: [...HOME_POSE], targets: motors.map(() => null),
       pendingTargets: new Map(), targetTimer: null, sendingTargets: false, nextTargetAt: 0, stopping: false,
       draftCount: 0, presetCount: 0, step: 0,
       ready: false, moving: false, playback: null, action: null, request: null,
     };
     session = active;
+    usbLatest = null;
+    usbSamples = [];
     active.reading = read(active);
     const startedAt = performance.now();
     active.timer = setInterval(() => {
       const now = performance.now();
       const elapsed = now - startedAt;
-      if (!active.ready && elapsed > 5000) {
-        void disconnect('A porta USB abriu, mas o ESP32 não respondeu. Pressione EN (RESET) na placa e tente conectar novamente.');
+      if (!active.ready && elapsed > 10000) {
+        void disconnect('A USB abriu, mas não recebeu STATUS e LIST do ESP32. Confira a porta CH9102 e reconecte. Use Instalar firmware somente se a placa estiver vazia ou com firmware incompatível.');
       } else if (active.ready && active.request && now - active.request.sentAt > 2500) {
         void disconnect('O ESP32 deixou de responder durante a conexão. Confira o cabo USB e conecte novamente.');
-      } else if (!active.ready && active.request && now - active.request.sentAt > 700) {
+      } else if (!active.ready && active.request && now - active.request.sentAt > 1500) {
         active.request = null;
-      } else if (elapsed > 350 && !active.action) {
+      } else if (elapsed > 1000 && !active.action) {
         refresh(active, !active.ready);
       }
     }, 200);
@@ -375,11 +485,13 @@ async function connect() {
 
 async function command(text) {
   const active = session;
-  if (!active?.ready || active.action) return;
+  if (!active?.ready || active.closing || active.action || active.stopping || sortPending || active.sortTransition || colorLocked(active.color)) return;
+  if (text.startsWith('COLOR ') && (active.moving || active.playback || active.targets.some(Boolean))) return;
   const action = {};
   joystick.armed = false;
   joystick.moved = false;
   active.action = action;
+  publishUsbState();
   if (text === 'H') {
     cancelTargets(active);
     active.targets.fill(null);
@@ -399,17 +511,83 @@ async function command(text) {
     }
   } finally {
     if (!awaitingStatus && active.action === action) active.action = null;
-    if (active === session) render();
+    if (active === session) { render(); publishUsbState(); }
   }
 }
 
-buttons.connect.addEventListener('click', connect);
+buttons.connect.addEventListener('click', () => void connect());
+
+flashButton.addEventListener('click', async () => {
+  if (session || connecting || flashing) return;
+  if (!navigator.serial) {
+    message('Use Chrome ou Edge para instalar o firmware via USB.', true);
+    return;
+  }
+  if (!window.confirm('Instalar o firmware A3 de quatro atuadores no ESP32 clássico? Isso substitui o programa atual. Desligue a alimentação dos servos antes de continuar.')) return;
+  flashing = true;
+  render();
+  let port;
+  let transport;
+  let installed = false;
+  try {
+    port = await navigator.serial.requestPort({ filters: [esp32Usb] });
+    message('Carregando o firmware A3…');
+    const { ESPLoader, Transport } = await import('/firmware/esptool.js');
+    const manifestResponse = await fetch('/firmware/manifest.json');
+    if (!manifestResponse.ok) throw new Error('Firmware indisponível no servidor.');
+    const manifest = await manifestResponse.json();
+    const fileArray = await Promise.all(manifest.map(async ({ path, address, size }) => {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error('Não foi possível carregar ' + path);
+      const data = new Uint8Array(await response.arrayBuffer());
+      if (data.length !== size) throw new Error('Arquivo de firmware incompleto.');
+      return { address, data };
+    }));
+    transport = new Transport(port);
+    const loader = new ESPLoader({ transport, baudrate: 115200 });
+    message('Identificando o ESP32…');
+    await loader.main();
+    if (loader.chip.CHIP_NAME !== 'ESP32' || await loader.detectFlashSize() !== '4MB') {
+      throw new Error('Este firmware requer ESP32 clássico com flash de 4 MB.');
+    }
+    await loader.writeFlash({
+      fileArray, flashMode: 'keep', flashFreq: 'keep', flashSize: 'keep',
+      eraseAll: false, compress: true,
+      reportProgress: (index, written, total) => {
+        message(`Gravando firmware (${index + 1}/${fileArray.length}) · ${Math.floor(100 * written / total)}%`);
+      },
+    });
+    message('Verificando a memória flash…');
+    for (const { address, size, md5 } of manifest) {
+      if ((await loader.flashMd5sum(address, size)).toLowerCase() !== md5) {
+        throw new Error('Falha na verificação do firmware gravado.');
+      }
+    }
+    await loader.after('hard_reset');
+    installed = true;
+  } catch (error) {
+    message(`Instalação interrompida: ${error.message}`, true);
+  } finally {
+    if (transport && (port.readable || port.writable)) {
+      try { await transport.disconnect(); }
+      catch (error) { installed = false; message(`Não foi possível liberar a USB: ${error.message}`, true); }
+    }
+    if (installed) await new Promise(resolve => setTimeout(resolve, 1000));
+    flashing = false;
+    render();
+  }
+  if (installed) {
+    message('Firmware verificado. Conectando ao ESP32…');
+    await connect(port);
+  }
+});
 function stopMovement(active) {
   if (!active?.writer || active.closing) return;
   joystick.armed = false;
   joystick.moved = false;
   active.stopping = true;
   active.action = null;
+  publishUsbState();
   cancelTargets(active);
   void write(active, 'STOP\n');
   render();
@@ -524,7 +702,7 @@ function pollJoystick() {
   let label = pad ? (joystick.mapping ? 'Controle detectado' : 'Calibração necessária') : pads.length ? 'Controle sem eixos suficientes' : 'Aguardando controle';
   const active = session;
   const canMove = pad && joystick.mapping && !setup && focused && active?.ready &&
-    !active.closing && !active.playback && !active.action && !active.stopping;
+    !active.closing && !active.playback && !active.action && !active.stopping && !sortPending && !active.sortTransition && !colorLocked(active.color);
   const clawEnabled = byId('joystick-claw').checked;
   const axes = motors.map((_, index) => {
     const entry = joystick.mapping?.[index];
@@ -587,7 +765,7 @@ buttons.stop.addEventListener('click', () => stopMovement(session));
 headerStop.addEventListener('click', () => stopMovement(session));
 buttons.clear.addEventListener('click', async () => {
   const active = session;
-  if (!active?.ready || active.closing) return;
+  if (!active?.ready || active.closing || sortPending || active.sortTransition || colorLocked(active.color)) return;
   if (!window.confirm('Apagar o rascunho e o preset salvo da memória do ESP32?')) return;
   joystick.armed = false;
   joystick.moved = false;
@@ -605,11 +783,55 @@ for (const [id, text] of Object.entries({ home: 'H', add: 'ADD', reset: 'NEW', s
   buttons[id].addEventListener('click', () => void command(text));
 }
 window.addEventListener('beforeunload', (event) => {
-  if (session?.playback || session?.moving || session?.targets.some((target) => target !== null)) event.preventDefault();
+  if (sortPending || session?.sortTransition || colorLocked(session?.color) || session?.playback || session?.moving || session?.targets.some((target) => target !== null)) event.preventDefault();
 });
 render();
 
+
+
+async function sendSort(text, sessionId, expectedMode, ticket) {
+  const active = session;
+  const d = active?.color;
+  if (!active?.ready || active.closing || active.stopping || active.action || sortPending ||
+      active.sortSessionId !== sessionId || d?.sortProtocol !== 1 ||
+      Date.now() - d.timestamp >= 1500 || (expectedMode && d.mode !== expectedMode) ||
+      (ticket && d.ticket !== ticket)) throw new Error('Sessão USB ou ticket indisponível');
+  if (/^SORT (ARM|TESTBEGIN) /.test(text+' ')) {
+    if(active.sortTransition || colorLocked(d) || active.moving || active.playback || active.targets.some(Boolean)) throw new Error('Braço ocupado');
+    active.sortTransition = true;
+  }
+  sortPending = true;
+  joystick.armed = joystick.moved = false;
+  render();
+  let handler, timer;
+  try {
+    const ack = new Promise(resolve => {
+      handler = event => {
+        if (event.detail.sessionId === sessionId && event.detail.line.startsWith('SORT_ACK ')) resolve(event.detail.line);
+      };
+      window.addEventListener('a3:sort-line', handler);
+      timer = setTimeout(() => resolve(null), 650);
+    });
+    if (!await write(active, text+'\n')) throw new Error('Falha USB');
+    const reply = await ack;
+    if (active !== session || active.stopping || !reply?.startsWith('SORT_ACK OK ')) throw new Error(reply || 'Sem confirmação do ESP32');
+    const expected = {ARM:'ARMED',TESTBEGIN:'TESTBEGIN',BEGIN:'BEGIN',STEP:'STEP',RUN:'RUNNING',DENY:'DENIED',CONFIRM:'CONFIRMED'}[text.split(' ')[1]];
+    if (reply !== 'SORT_ACK OK '+expected) throw new Error('Confirmação inesperada');
+    return reply;
+  } finally {
+    clearTimeout(timer);
+    window.removeEventListener('a3:sort-line', handler);
+    sortPending = false;
+    render();
+  }
+}
+mountSorting({
+  command, stop: () => stopMovement(session), request: publishUsbState, sendSort, capturePose: captureCurrentPose,
+  configure: state => { sortingConfig = state; },
+});
+
 const cameraService = 'https://vdo.ninja/';
+const cameraPairingKey = 'a3-camera-pairing-v1';
 const connectCamera = document.getElementById('camera-connect');
 const toggleQrButton = document.getElementById('toggle-qr');
 const cameraPreviewGrid = document.getElementById('camera-preview-grid');
@@ -623,26 +845,18 @@ const cameraStatus = document.getElementById('camera-status');
 const captureButton = document.getElementById('camera-capture');
 const captureStatus = document.getElementById('camera-capture-status');
 const shelfAnalysis = document.getElementById('shelf-analysis');
-const shelfLevels = document.getElementById('shelf-levels');
 const shelfStatus = document.getElementById('shelf-status');
 const shelfFrame = document.getElementById('shelf-frame');
 const analysisIntervalMs = 500;
 const analysisCanvas = document.createElement('canvas');
 const analysisContext = analysisCanvas.getContext('2d', { willReadFrequently: true });
 const overlayContext = shelfFrame.getContext('2d');
-// Regiões medidas no quadro de referência de 775 × 436 pixels.
-const shelfBounds = [194, 30, 613, 433];
-const shelfRegions = [
-  { name: 'Superior', bounds: [275, 75, 505, 160] },
-  { name: 'Meio', bounds: [275, 235, 505, 312] },
-  { name: 'Inferior', bounds: [275, 365, 505, 436] },
-];
-const pairingHelp = 'No tablet, permita a câmera, selecione a traseira e inicie a transmissão. Mantenha a página aberta.';
+const visionResolution = 640;
+const pairingHelp = 'No tablet, permita a câmera, selecione a traseira e inicie a transmissão com o tablet na horizontal. Mantenha a página aberta.';
 let qrLibrary;
 let pendingCapture;
 let analysisTimer;
 let saveNextFrame = false;
-let shelfState = '';
 let trainingFrameRequested = false;
 const sampleThumbUrls = new Map();
 
@@ -704,6 +918,7 @@ async function showCameraQr(link) {
 
 connectCamera.addEventListener('click', () => {
   if (!pairing.hidden) {
+    try { sessionStorage.removeItem(cameraPairingKey); } catch {}
     clearInterval(analysisTimer);
     finishFrame();
     saveNextFrame = false;
@@ -727,7 +942,12 @@ connectCamera.addEventListener('click', () => {
 
   const streamId = crypto.randomUUID().replaceAll('-', '');
   const password = crypto.randomUUID().replaceAll('-', '');
-  tabletLink.value = streamUrl({ push: streamId, password, webcam: '1', audiodevice: '0', quality: '2', maxframerate: '30' });
+  openCameraPairing(streamId, password);
+});
+
+function openCameraPairing(streamId, password) {
+  try { sessionStorage.setItem(cameraPairingKey, JSON.stringify({ streamId, password })); } catch {}
+  tabletLink.value = streamUrl({ push: streamId, password, webcam: '1', audiodevice: '0', quality: '2', maxframerate: '30', aspectratio: 'landscape', forcelandscape: '1' });
 
   const viewer = document.createElement('iframe');
   viewer.title = 'Imagem ao vivo da câmera do tablet';
@@ -750,23 +970,27 @@ connectCamera.addEventListener('click', () => {
   cameraStatus.textContent = 'Gerando QR code…';
   void showCameraQr(tabletLink.value);
   analysisTimer = setInterval(requestCameraFrame, analysisIntervalMs);
-});
+}
 
 function finishFrame() {
   clearTimeout(pendingCapture?.timeout);
   pendingCapture = undefined;
 }
 
+function publishVision(snapshot) {
+  window.dispatchEvent(new CustomEvent('a3:shelf-vision', { detail: snapshot }));
+}
+
 function clearShelf(message) {
+  publishVision(null);
   shelfFrame.hidden = true;
-  if (shelfState) shelfLevels.replaceChildren();
-  shelfState = '';
   if (shelfStatus.textContent !== message) shelfStatus.textContent = message;
 }
 
 function failCameraFrame() {
   finishFrame();
   clearShelf('Aguardando a imagem do tablet…');
+  cameraStatus.textContent = 'Sem imagem do tablet. Confira se a transmissão está aberta com o link deste pareamento.';
   if (trainingFrameRequested) {
     renderTrainingLibraryAfterRequest();
     trainingStatus.textContent = 'Nenhuma imagem recebida. Confira a transmissão e tente novamente.';
@@ -782,13 +1006,14 @@ function failCameraFrame() {
 function requestCameraFrame() {
   const viewer = cameraView.firstElementChild;
   if (!viewer?.contentWindow || pendingCapture) return;
-  if (byId('camera-workspace').hidden || (!trainingPanel.hidden && !trainingFrameRequested)) return;
+  const integrated = !byId('color-workspace').hidden || colorLocked(session?.color);
+  if (!integrated && (byId('camera-workspace').hidden || (!trainingPanel.hidden && !trainingFrameRequested))) return;
 
   const url = new URL(viewer.src);
   const streamId = url.searchParams.get('view');
   const requestId = crypto.randomUUID();
   const timeout = setTimeout(failCameraFrame, 2500);
-  pendingCapture = { viewer, streamId, requestId, timeout };
+  pendingCapture = { viewer, streamId, requestId, timeout, requestedAt: Date.now(), sortingRevision: sortingConfig.revision };
   viewer.contentWindow.postMessage({ getVideoFrame: true, streamID: streamId, cib: requestId }, url.origin);
 }
 
@@ -800,67 +1025,17 @@ captureButton.addEventListener('click', () => {
   requestCameraFrame();
 });
 
-function scaleShelfBounds([left, top, right, bottom], width, height) {
-  const x = Math.round(left * width / 775);
-  const y = Math.round(top * height / 436);
-  return [x, y, Math.round(right * width / 775) - x, Math.round(bottom * height / 436) - y];
+function detectRegion(context, width, height, region = [0, 0, 1, 1]) {
+  const [left, top, right, bottom] = region;
+  const x = Math.round(left * width), y = Math.round(top * height);
+  const w = Math.round(right * width) - x, h = Math.round(bottom * height) - y;
+  if (w <= 0 || h <= 0) return [];
+  const { data } = context.getImageData(x, y, w, h);
+  return detectColorComponents(data, w, h, colorModel).map(detection => ({ ...detection,
+    bounds: [detection.bounds[0] + x, detection.bounds[1] + y, ...detection.bounds.slice(2)] }));
 }
 
-function colorBin(red, green, blue) {
-  const total = red + green + blue;
-  if (!total) return 0;
-  const r = Math.min(15, Math.floor(16 * red / total));
-  const g = Math.min(15, Math.floor(16 * green / total));
-  const light = Math.min(7, Math.floor(total / 96));
-  return (r * 16 + g) * 8 + light;
-}
-
-function shelfOccupancy(context, width, height) {
-  const classes = colorModel?.classes ?? ['Verde'];
-  return shelfRegions.map(({ bounds }) => {
-    const [x, y, regionWidth, regionHeight] = scaleShelfBounds(bounds, width, height);
-    const { data } = context.getImageData(x, y, regionWidth, regionHeight);
-    const counts = new Uint32Array(classes.length);
-    const pixelClass = new Uint16Array(data.length / 4);
-    for (let i = 0; i < data.length; i += 4) {
-      const red = data[i];
-      const green = data[i + 1];
-      const blue = data[i + 2];
-      const classification = colorModel
-        ? colorModel.bins[colorBin(red, green, blue)]
-        : Number(green >= 35 && green - red >= 14 && blue - red >= 8 && green >= blue - 6);
-      if (classification) {
-        pixelClass[i / 4] = classification;
-        counts[classification - 1]++;
-      }
-    }
-    const detections = [];
-    for (let index = 0; index < classes.length; index++) {
-      if (counts[index] < regionWidth * regionHeight * 0.05) continue;
-      const columns = new Uint32Array(regionWidth);
-      const rows = new Uint32Array(regionHeight);
-      for (let pixel = 0; pixel < pixelClass.length; pixel++) {
-        if (pixelClass[pixel] !== index + 1) continue;
-        columns[pixel % regionWidth]++;
-        rows[Math.floor(pixel / regionWidth)]++;
-      }
-      // Ignora pontos isolados ao estimar as bordas de cada classe.
-      const hasColumn = count => count >= Math.max(1, regionHeight * 0.08);
-      const hasRow = count => count >= Math.max(1, regionWidth * 0.08);
-      const firstColumn = columns.findIndex(hasColumn);
-      const firstRow = rows.findIndex(hasRow);
-      if (firstColumn < 0 || firstRow < 0) continue;
-      detections.push({ label: classes[index], bounds: [
-        x + firstColumn, y + firstRow,
-        columns.findLastIndex(hasColumn) - firstColumn + 1,
-        rows.findLastIndex(hasRow) - firstRow + 1,
-      ] });
-    }
-    return detections;
-  });
-}
-
-function drawShelfBoxes(boxes, summary, width, height) {
+function drawShelfBoxes(boxes, width, height) {
   if (shelfFrame.width !== width) shelfFrame.width = width;
   if (shelfFrame.height !== height) shelfFrame.height = height;
   const context = overlayContext;
@@ -872,11 +1047,10 @@ function drawShelfBoxes(boxes, summary, width, height) {
   const padding = 4;
   const labelHeight = fontSize + 2 * padding;
 
-  function drawLabeledBox(box, label, color, dashed = false) {
+  function drawLabeledBox(box, label, color) {
     const [x, y] = box;
     const labelWidth = Math.ceil(context.measureText(label).width) + 2 * padding;
     const labelY = y >= labelHeight ? y - labelHeight : y;
-    context.setLineDash(dashed ? [6, 4] : []);
     context.strokeStyle = color;
     context.strokeRect(...box);
     context.fillStyle = color;
@@ -885,7 +1059,6 @@ function drawShelfBoxes(boxes, summary, width, height) {
     context.fillText(label, x + padding, labelY + labelHeight / 2);
   }
 
-  drawLabeledBox(scaleShelfBounds(shelfBounds, width, height), summary, '#d0d0d0', true);
   for (const box of boxes) {
     if (box) drawLabeledBox(box.bounds, box.label, '#fff');
   }
@@ -895,39 +1068,37 @@ async function analyzeShelf(image, request) {
   try {
     const bitmap = await createImageBitmap(image);
     let boxes;
-    let summary;
     try {
       if (pendingCapture !== request) return;
-      const scale = Math.min(1, 400 / Math.max(bitmap.width, bitmap.height));
+      const scale = Math.min(1, visionResolution / Math.max(bitmap.width, bitmap.height));
       const width = Math.max(1, Math.round(bitmap.width * scale));
       const height = Math.max(1, Math.round(bitmap.height * scale));
       if (analysisCanvas.width !== width) analysisCanvas.width = width;
       if (analysisCanvas.height !== height) analysisCanvas.height = height;
       analysisContext.drawImage(bitmap, 0, 0, width, height);
-      boxes = shelfOccupancy(analysisContext, width, height);
-      const occupied = boxes.filter(level => level.length).length;
-      summary = `${occupied ? 'Ocupada' : 'Vazia'} · ${occupied}/${shelfRegions.length}`;
-      drawShelfBoxes(boxes.flat(), summary, width, height);
+      boxes = detectRegion(analysisContext, width, height);
+      drawShelfBoxes(boxes, width, height);
     } finally {
       bitmap.close();
     }
 
-    const state = boxes.map(level => level.length ? '1' : '0').join('');
-    if (state !== shelfState) {
-      shelfLevels.replaceChildren(...shelfRegions.map(({ name }, index) => {
-        const row = document.createElement('div');
-        const label = document.createElement('dt');
-        const value = document.createElement('dd');
-        label.textContent = name;
-        value.textContent = boxes[index].length ? 'Ocupado' : 'Livre';
-        value.dataset.occupied = String(Boolean(boxes[index].length));
-        row.append(label, value);
-        return row;
-      }));
-      shelfState = state;
-      const message = `Prateleira ${summary.toLowerCase()}`;
-      if (shelfStatus.textContent !== message) shelfStatus.textContent = message;
-    }
+    publishVision({
+      timestamp: Date.now(), requestedAt: request.requestedAt, frameId: request.requestId,
+      trained: Boolean(colorModel) && !fittingColorModel,
+      classes: colorModel?.classes ?? [],
+      detections: boxes.map(box => ({ ...box, bounds: box.bounds.map((v, i) => v / (i % 2 ? analysisCanvas.height : analysisCanvas.width)) })),
+      revision: request.sortingRevision,
+      sortingRegions: sortingConfig.config.sectors.map(sector => {
+        const width = analysisCanvas.width, height = analysisCanvas.height;
+        const detections = detectRegion(analysisContext, width, height, sector.region);
+        const labels = detections.map(box=>box.label);
+        const pixels = signature(analysisContext,sector.region,width,height);
+        return {id:sector.id,labels,detections,signature:pixels,state:occupancy(labels,pixels,sector.background)};
+      }),
+      preview: analysisCanvas.toDataURL('image/jpeg',0.65),
+    });
+    const message = boxes.length ? `${boxes.length} peça(s) detectada(s)` : 'Nenhuma peça detectada.';
+    if (shelfStatus.textContent !== message) shelfStatus.textContent = message;
     shelfFrame.hidden = false;
     finishFrame();
   } catch {
@@ -949,6 +1120,7 @@ window.addEventListener('message', (event) => {
   }
 
   request.received = true;
+  cameraStatus.textContent = 'Imagem do tablet recebida.';
   if (trainingFrameRequested) {
     trainingFrameRequested = false;
     openTrainingSample({ id: crypto.randomUUID(), capturedAt: new Date().toISOString(), image, description: '', boxes: [], empty: false });
@@ -958,7 +1130,7 @@ window.addEventListener('message', (event) => {
     captureButton.disabled = false;
     downloadCameraFrame(image);
   }
-  if (trainingPanel.hidden) void analyzeShelf(image, request);
+  if (trainingPanel.hidden || byId('camera-workspace').hidden && !trainingFrameRequested) void analyzeShelf(image, request);
   else finishFrame();
 });
 
@@ -1009,11 +1181,17 @@ const colorModelKey = 'prateleira-modelo-cor-v1';
 const colorBinCount = 16 * 16 * 8;
 let colorModel;
 let fittingColorModel = false;
+let deletingTrainingSample = false;
+let importingTrainingSamples = false;
 let trainingDb;
 let trainingSamples = [];
 let trainingDraft;
 let trainingImageUrl;
 let trainingDrag;
+
+function trainingLibraryBusy() {
+  return fittingColorModel || deletingTrainingSample || importingTrainingSamples || Boolean(trainingDraft) || trainingFrameRequested;
+}
 
 function renderTrainingLibraryAfterRequest() {
   trainingFrameRequested = false;
@@ -1033,13 +1211,13 @@ byId('show-camera').addEventListener('click', () => showTraining(false));
 byId('show-training').addEventListener('click', () => showTraining(true));
 window.addEventListener('a3:viewchange', () => {
   if (byId('control-panel').hidden) releaseJoystick();
-  if (!byId('camera-workspace').hidden) requestCameraFrame();
+  requestCameraFrame();
   render();
 });
 
 function syncTrainingCapture() {
-  trainingCapture.disabled = pairing.hidden || trainingFrameRequested || Boolean(trainingDraft);
-  if (trainingDraft || trainingFrameRequested) return;
+  trainingCapture.disabled = pairing.hidden || trainingLibraryBusy();
+  if (trainingLibraryBusy()) return;
   const prompt = pairing.hidden ? 'Conecte a câmera para capturar um exemplo.' : '';
   if (pairing.hidden || trainingStatus.textContent === 'Conecte a câmera para capturar um exemplo.') trainingStatus.textContent = prompt;
 }
@@ -1186,9 +1364,12 @@ function getSampleThumbUrl(sample) {
 }
 
 function renderTrainingLibrary() {
+  const busy = trainingLibraryBusy();
   byId('training-count').textContent = `Exemplos salvos (${trainingSamples.length})`;
-  trainingExport.disabled = !trainingSamples.length;
-  trainingFit.disabled = fittingColorModel || !trainingSamples.some(sample => sample.empty) || !trainingSamples.some(sample => sample.boxes.length);
+  trainingExport.disabled = busy || !trainingSamples.length;
+  trainingImport.disabled = busy || !trainingDb;
+  trainingFit.disabled = busy || !trainingSamples.some(sample => sample.empty) || !trainingSamples.some(sample => sample.boxes.length);
+  trainingCapture.disabled = pairing.hidden || busy;
   const counts = new Map();
   for (const { boxes } of trainingSamples) {
     for (const { label } of boxes) counts.set(label, (counts.get(label) ?? 0) + 1);
@@ -1217,7 +1398,7 @@ function renderTrainingLibrary() {
     const item = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
-    button.disabled = Boolean(trainingDraft) || trainingFrameRequested;
+    button.disabled = busy;
     const classesInSample = sample.empty ? 'Imagem sem peças' : [...new Set(sample.boxes.map(box => box.label))].join(', ');
     const thumbUrl = getSampleThumbUrl(sample);
     if (thumbUrl) {
@@ -1237,16 +1418,58 @@ function renderTrainingLibrary() {
     button.append(meta);
     button.title = [classesInSample, sample.description, new Date(sample.capturedAt).toLocaleString('pt-BR')].filter(Boolean).join(' · ');
     button.addEventListener('click', () => {
-      if (!trainingDraft && !trainingFrameRequested) openTrainingSample(sample);
+      if (!trainingLibraryBusy()) openTrainingSample(sample);
     });
-    item.append(button);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'training-sample-delete danger';
+    remove.textContent = 'Excluir';
+    remove.setAttribute('aria-label', `Excluir exemplo: ${classesInSample}${sample.description ? ` — ${sample.description}` : ''}`);
+    remove.disabled = busy || !trainingDb;
+    remove.addEventListener('click', () => void deleteTrainingSample(sample));
+    item.append(button, remove);
     return item;
   }));
 }
 
+async function deleteTrainingSample(sample) {
+  if (!trainingDb || trainingLibraryBusy()) return;
+  const label = sample.description || (sample.empty ? 'Imagem sem peças' : sample.boxes.map(box => box.label).join(', '));
+  if (!window.confirm(`Excluir o exemplo "${label}"? Os demais serão preservados. O modelo de cor precisará ser treinado novamente.`)) return;
+
+  deletingTrainingSample = true;
+  renderTrainingLibrary();
+  try {
+    // Invalidate the persisted model first so deleted data cannot survive a reload.
+    localStorage.removeItem(colorModelKey);
+    colorModel = undefined;
+    showColorModel();
+    clearShelf('Aguardando a imagem do tablet…');
+    await new Promise((resolve, reject) => {
+      const transaction = trainingDb.transaction('samples', 'readwrite');
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error);
+      transaction.objectStore('samples').delete(sample.id);
+    });
+    trainingSamples = trainingSamples.filter(previous => previous.id !== sample.id);
+    const thumbUrl = sampleThumbUrls.get(sample.id);
+    if (thumbUrl) URL.revokeObjectURL(thumbUrl);
+    sampleThumbUrls.delete(sample.id);
+    trainingStatus.textContent = 'Exemplo excluído. Treine novamente com os exemplos restantes.';
+  } catch {
+    trainingStatus.textContent = 'Não foi possível excluir o exemplo. Confira o armazenamento e tente novamente.';
+  } finally {
+    deletingTrainingSample = false;
+    renderTrainingLibrary();
+  }
+}
+
 function showColorModel() {
+  window.dispatchEvent(new CustomEvent('a3:vision-model', { detail: colorModel?.classes ?? [] }));
   trainingTest.disabled = !colorModel || fittingColorModel;
-  if (colorModel) trainingModelStatus.textContent = `Modelo de cor ativo · ${colorModel.classes.join(', ')}`;
+  trainingModelStatus.textContent = colorModel
+    ? `Modelo de cor ativo · ${colorModel.classes.join(', ')}`
+    : 'Nenhum modelo de cor ativo. Salve um exemplo marcado e uma imagem sem peças para treinar.';
 }
 
 try {
@@ -1275,12 +1498,12 @@ async function fitColorModel(samples) {
   for (const sample of samples) {
     const image = await createImageBitmap(sample.image);
     try {
-      const scale = Math.min(1, 400 / Math.max(image.width, image.height));
+      const scale = Math.min(1, visionResolution / Math.max(image.width, image.height));
       canvas.width = Math.max(1, Math.round(image.width * scale));
       canvas.height = Math.max(1, Math.round(image.height * scale));
       context.drawImage(image, 0, 0, canvas.width, canvas.height);
       if (sample.empty) {
-        for (const { bounds } of shelfRegions) countColors(...scaleShelfBounds(bounds, canvas.width, canvas.height), background);
+        countColors(0, 0, canvas.width, canvas.height, background);
       }
       for (const box of sample.boxes) {
         // Usa o centro da anotação para reduzir a influência do fundo nas bordas.
@@ -1319,6 +1542,8 @@ async function fitColorModel(samples) {
 trainingFit.addEventListener('click', async () => {
   if (trainingFit.disabled) return;
   fittingColorModel = true;
+  renderTrainingLibrary();
+  clearShelf("Treinando o modelo de visão…");
   trainingFit.disabled = true;
   trainingTest.disabled = true;
   trainingModelStatus.textContent = 'Treinando com os exemplos salvos…';
@@ -1408,7 +1633,7 @@ trainingExport.addEventListener('click', async () => {
   } catch {
     trainingStatus.textContent = 'Não foi possível exportar os exemplos.';
   } finally {
-    trainingExport.disabled = !trainingSamples.length;
+    trainingExport.disabled = trainingLibraryBusy() || !trainingSamples.length;
   }
 });
 
@@ -1433,8 +1658,12 @@ async function readTrainingImport(file) {
 
 trainingImport.addEventListener('change', async () => {
   const [file] = trainingImport.files;
-  if (!file || !trainingDb) return;
-  trainingImport.disabled = true;
+  if (!file || !trainingDb || trainingLibraryBusy()) {
+    trainingImport.value = '';
+    return;
+  }
+  importingTrainingSamples = true;
+  renderTrainingLibrary();
   try {
     const incoming = await readTrainingImport(file);
     const added = await new Promise((resolve, reject) => {
@@ -1464,7 +1693,8 @@ trainingImport.addEventListener('change', async () => {
     trainingStatus.textContent = `Falha ao importar exemplos. ${error.message}`;
   } finally {
     trainingImport.value = '';
-    trainingImport.disabled = false;
+    importingTrainingSamples = false;
+    renderTrainingLibrary();
   }
 });
 
@@ -1477,7 +1707,6 @@ try {
     request.onsuccess = () => {
       trainingSamples = request.result.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
       renderTrainingLibrary();
-      trainingImport.disabled = false;
     };
     request.onerror = () => { trainingStatus.textContent = 'Não foi possível carregar os exemplos salvos.'; };
   };
@@ -1485,3 +1714,11 @@ try {
 } catch {
   trainingStatus.textContent = 'O armazenamento deste navegador está indisponível.';
 }
+
+// Keep the same sender credentials across a reload in the operator's tab.
+try {
+  const savedPairing = JSON.parse(sessionStorage.getItem(cameraPairingKey));
+  if (/^[a-f0-9]{32}$/.test(savedPairing?.streamId) && /^[a-f0-9]{32}$/.test(savedPairing?.password)) {
+    openCameraPairing(savedPairing.streamId, savedPairing.password);
+  }
+} catch {}
